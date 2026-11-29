@@ -1,9 +1,9 @@
 // Sulehri — a friendly AI tutor that lives next to your cursor.
-// Hold Control + Option, ask out loud, let go.
+// Hold the talk keys (default fn + Control), ask out loud, let go.
 // Sulehri looks at your screen, explains slowly in simple English,
 // draws on your screen live, and builds a diagram on the board.
 // Runs on your Claude plan through the `claude` command (Claude Code).
-// Voice: Kokoro, an open-source voice model running on your Mac.
+// Voice: ElevenLabs (key ELEVEN_LABS in ~/Sulehri/.env), with Kokoro on your Mac as backup.
 
 import Cocoa
 import AVFoundation
@@ -16,11 +16,49 @@ let defaults = UserDefaults.standard
 func setting<T>(_ key: String, _ fallback: T) -> T { defaults.object(forKey: key) as? T ?? fallback }
 var modelChoice: String { get { setting("model", "sonnet") } set { defaults.set(newValue, forKey: "model") } }
 var voiceChoice: String { get { setting("voice", "af_heart") } set { defaults.set(newValue, forKey: "voice") } }
+/// Until you pick one, use the ElevenLabs voice closest to your old Kokoro choice.
+let elDefaults = ["af_heart": "EXAVITQu4vr4xnSDxMaL", "af_bella": "hpp4J3VqNfWAUOO0d1Us", "af_nicole": "XrExE9yKIg1WjnnlVkGX",
+                  "bf_emma": "Xb7hH8MSUJpSbSDYk0k2", "am_michael": "iP95p4xoKVk53GoZ742B", "am_fenrir": "nPczCjzI2devNBz1zQrb",
+                  "am_puck": "TX3LPaxmHKxFdv7VOQHJ", "bm_george": "JBFqnCBsd6RMkjVDRZzb"]
+var elVoice: String { get { setting("elVoice", elDefaults[voiceChoice] ?? "EXAVITQu4vr4xnSDxMaL") } set { defaults.set(newValue, forKey: "elVoice") } }
+/// The ElevenLabs voices that come with the account.
+let elevenVoices: [(String, [(String, String)])] = [
+    ("Female", [("Sarah — warm, reassuring", "EXAVITQu4vr4xnSDxMaL"), ("Jessica — playful, warm", "cgSgspJ2msm6clMCkdW9"),
+                ("Bella — bright", "hpp4J3VqNfWAUOO0d1Us"), ("Matilda — professional", "XrExE9yKIg1WjnnlVkGX"),
+                ("Laura — lively", "FGY2WhTYpPnrIDTdsKH5"), ("Alice — British teacher", "Xb7hH8MSUJpSbSDYk0k2"),
+                ("Lily — British, soft", "pFZP5JQG7iQjIQuC4Bku")]),
+    ("Male", [("Chris — friendly", "iP95p4xoKVk53GoZ742B"), ("Will — relaxed", "bIHbv24MWmeRgasZH58o"),
+              ("Eric — smooth", "cjVigY5qzO86Huf0OWal"), ("Brian — deep, calm", "nPczCjzI2devNBz1zQrb"),
+              ("Roger — laid-back", "CwhRBWXzGAHq8TQ4Fs17"), ("Liam — energetic", "TX3LPaxmHKxFdv7VOQHJ"),
+              ("Bill — wise", "pqHfZKP75CvOlQylNhV4"), ("Adam — firm", "pNInz6obpgDQGcFmaJgB"),
+              ("Callum — husky", "N2lVS1w4EtoT3dr4eOWO"), ("Harry — bold", "SOYHLrjzK2X1ezoPC6cr"),
+              ("George — British storyteller", "JBFqnCBsd6RMkjVDRZzb"), ("Daniel — British broadcaster", "onwK4e9ZLuTAKqWW03F9"),
+              ("Charlie — Australian", "IKne3meq5aSn9XLyUdCD")]),
+    ("Neutral", [("River — relaxed, clear", "SAz9YHcvj6GT2YYXdXww")]),
+]
 var speedChoice: Double { get { setting("speed", 0.85) } set { defaults.set(newValue, forKey: "speed") } }
 var autoBoard: Bool { get { setting("autoBoard", true) } set { defaults.set(newValue, forKey: "autoBoard") } }
+
+/// The keys you hold to talk. Only these modifier keys count; any other key pressed during the hold cancels it.
+let talkModifierMask: CGEventFlags = [.maskSecondaryFn, .maskControl, .maskAlternate, .maskCommand, .maskShift]
+var talkKeys: CGEventFlags {
+    get { CGEventFlags(rawValue: UInt64(setting("talkKeys", Int(CGEventFlags([.maskSecondaryFn, .maskControl]).rawValue)))) }
+    set { defaults.set(Int(newValue.intersection(talkModifierMask).rawValue), forKey: "talkKeys") }
+}
+func keysLabel(_ f: CGEventFlags) -> String {
+    var parts: [String] = []
+    if f.contains(.maskSecondaryFn) { parts.append("fn") }
+    if f.contains(.maskControl) { parts.append("⌃ Control") }
+    if f.contains(.maskAlternate) { parts.append("⌥ Option") }
+    if f.contains(.maskShift) { parts.append("⇧ Shift") }
+    if f.contains(.maskCommand) { parts.append("⌘ Command") }
+    return parts.joined(separator: " + ")
+}
+var talkLabel: String { keysLabel(talkKeys) }
 /// "wallpaper" = colors come from the desktop wallpaper. "topic" = a color theme per subject.
 var colorMode: String { get { setting("colorMode", "wallpaper") } set { defaults.set(newValue, forKey: "colorMode") } }
 var deepThink: Bool { get { setting("deepThink", false) } set { defaults.set(newValue, forKey: "deepThink") } }
+var soundsOn: Bool { get { setting("sounds", true) } set { defaults.set(newValue, forKey: "sounds") } }
 
 let home = FileManager.default.homeDirectoryForCurrentUser.path
 let supportDir = URL(fileURLWithPath: "\(home)/Library/Application Support/Sulehri", isDirectory: true)
@@ -138,6 +176,83 @@ func rulesPath() -> String {
 }
 func loadRules() -> String { (try? String(contentsOfFile: rulesPath(), encoding: .utf8)) ?? "" }
 
+// MARK: - Sounds (small soft tones made in code, so there are no sound files to ship)
+
+enum Sfx: CaseIterable {
+    case listen, sent, done, stop, error, erase, pop, tuck, grab, drop, hover
+    /// Each note: (pitch in Hz, when it starts in seconds, how long it rings, how loud 0...1)
+    var notes: [(Double, Double, Double, Double)] {
+        // Notes under 260 Hz are "bass bubbles": they start higher and drop fast, for a soft bouncy thump.
+        switch self {
+        case .listen: return [(146.83, 0, 0.18, 0.7), (587.33, 0.03, 0.16, 0.38), (880.0, 0.1, 0.24, 0.38)]   // rising: "I'm listening"
+        case .sent:   return [(880.0, 0, 0.14, 0.32), (659.25, 0.07, 0.22, 0.3), (130.81, 0.09, 0.2, 0.65)]   // falling: "got it"
+        case .done:   return [(130.81, 0, 0.3, 0.6), (659.25, 0.02, 0.26, 0.3), (783.99, 0.12, 0.26, 0.3), (1046.5, 0.22, 0.5, 0.34)]
+        case .stop:   return [(196.0, 0, 0.16, 0.65), (110.0, 0.08, 0.24, 0.7)]                              // low and short: stopped
+        case .error:  return [(155.56, 0, 0.2, 0.6), (138.59, 0.15, 0.32, 0.6)]                              // dull: something went wrong
+        case .erase:  return [(1318.5, 0, 0.05, 0.3)]                                                        // tiny tick
+        case .pop:    return [(164.81, 0, 0.22, 0.85), (659.25, 0.05, 0.14, 0.2), (987.77, 0.1, 0.2, 0.18)]   // bubbles open
+        case .tuck:   return [(246.94, 0, 0.1, 0.45), (123.47, 0.07, 0.22, 0.75)]                            // folds away
+        case .grab:   return [(220.0, 0, 0.1, 0.55)]
+        case .drop:   return [(110.0, 0, 0.24, 0.85), (440.0, 0.02, 0.08, 0.14)]
+        case .hover:  return [(246.94, 0, 0.06, 0.3)]
+        }
+    }
+}
+
+final class Sounds {
+    static let shared = Sounds()
+    private var data: [Sfx: Data] = [:]
+    private var live: [AVAudioPlayer] = []
+    private var lastPlayed: [Sfx: Date] = [:]
+    private init() { for s in Sfx.allCases { data[s] = Sounds.render(s.notes) } }
+
+    /// A soft, marimba-like tone for each note (a pure tone plus two quiet overtones that die away fast), as a WAV file in memory.
+    static func render(_ notes: [(Double, Double, Double, Double)]) -> Data {
+        let rate = 44100.0
+        let total = (notes.map { $0.1 + $0.2 }.max() ?? 0.1) + 0.03
+        var samples = [Double](repeating: 0, count: Int(total * rate))
+        for (freq, start, len, loud) in notes {
+            let first = Int(start * rate), count = Int(len * rate)
+            for i in 0..<count where first + i < samples.count {
+                let t = Double(i) / rate
+                let attack = min(1, t / 0.004)                      // 4 ms fade in, so there is no click
+                let release = min(1, (len - t) / 0.01)              // and a short fade out at the very end
+                let env = attack * release * exp(-t * 5.5 / len)
+                // Bass notes glide down into their pitch (the "bubble" feel).
+                let glide = freq < 260 ? 0.9 * (1 - exp(-t * 38)) / 38 : 0
+                let w = 2 * Double.pi * freq * (t + glide)
+                let tone = sin(w) + 0.32 * sin(2 * w) * exp(-t * 18) + 0.1 * sin(3 * w) * exp(-t * 30)
+                samples[first + i] += loud * env * tone
+            }
+        }
+        var pcm = Data(capacity: samples.count * 2)
+        for v in samples {
+            var x = Int16(max(-1, min(1, v * 0.7)) * 32767).littleEndian
+            withUnsafeBytes(of: &x) { pcm.append(contentsOf: $0) }
+        }
+        func le32(_ v: Int) -> [UInt8] { [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)] }
+        func le16(_ v: Int) -> [UInt8] { [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF)] }
+        var wav = Data()
+        wav.append(contentsOf: Array("RIFF".utf8) + le32(36 + pcm.count) + Array("WAVEfmt ".utf8))
+        wav.append(contentsOf: le32(16) + le16(1) + le16(1) + le32(Int(rate)) + le32(Int(rate) * 2) + le16(2) + le16(16))
+        wav.append(contentsOf: Array("data".utf8) + le32(pcm.count))
+        wav.append(pcm)
+        return wav
+    }
+
+    /// `gap` = don't repeat this sound more often than that (for the eraser tick).
+    func play(_ s: Sfx, volume: Float = 0.55, gap: Double = 0) {
+        guard soundsOn, let d = data[s] else { return }
+        if gap > 0, let last = lastPlayed[s], Date().timeIntervalSince(last) < gap { return }
+        lastPlayed[s] = Date()
+        guard let p = try? AVAudioPlayer(data: d) else { return }
+        p.volume = volume
+        live.removeAll { !$0.isPlaying }
+        live.append(p)
+        p.play()
+    }
+}
+
 // MARK: - Speech to text
 
 final class Listener {
@@ -148,55 +263,97 @@ final class Listener {
     private(set) var transcript = ""
     var onPartial: ((String) -> Void)?
     private(set) var isRunning = false
+    /// How loud the microphone is right now (0 = silence). Drives the little meter in the top bar.
+    private(set) var level: Float = 0
+    private var session = 0
+    private var finalWaiter: ((String) -> Void)?
 
     func start() throws {
         guard let recognizer = recognizer, recognizer.isAvailable else {
             throw NSError(domain: "Sulehri", code: 1, userInfo: [NSLocalizedDescriptionKey: "Speech recognition isn't available."])
         }
         transcript = ""
+        session += 1
+        let ses = session
+        finalWaiter = nil; level = 0
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         req.addsPunctuation = true
         request = req
         let input = engine.inputNode
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1024, format: input.outputFormat(forBus: 0)) { buf, _ in req.append(buf) }
+        input.installTap(onBus: 0, bufferSize: 1024, format: input.outputFormat(forBus: 0)) { [weak self] buf, _ in
+            req.append(buf)
+            guard let ch = buf.floatChannelData?[0] else { return }
+            let n = Int(buf.frameLength)
+            var sum: Float = 0, i = 0
+            while i < n { sum += ch[i] * ch[i]; i += 4 }
+            let rms = (sum / Float(max(1, n / 4))).squareRoot()
+            DispatchQueue.main.async { if let self = self, self.isRunning, ses == self.session { self.level = rms } }
+        }
         engine.prepare()
         try engine.start()
         isRunning = true
-        task = recognizer.recognitionTask(with: req) { [weak self] result, _ in
-            guard let r = result else { return }
-            let text = r.bestTranscription.formattedString
-            DispatchQueue.main.async { self?.transcript = text; self?.onPartial?(text) }
+        task = recognizer.recognitionTask(with: req) { [weak self] result, error in
+            let text = result?.bestTranscription.formattedString
+            let isFinal = result?.isFinal ?? false
+            DispatchQueue.main.async {
+                guard let self = self, ses == self.session else { return }
+                if let text = text {
+                    self.transcript = text
+                    if self.isRunning { self.onPartial?(text) }
+                }
+                // After you let go: hand the words over the moment the last ones are in, without waiting any longer.
+                if isFinal || (text == nil && error != nil) { self.deliverFinal() }
+            }
         }
+    }
+
+    private func deliverFinal() {
+        guard let w = finalWaiter else { return }
+        finalWaiter = nil
+        task?.cancel(); task = nil
+        w(transcript.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     func stop(_ done: @escaping (String) -> Void) {
         guard isRunning else { done(transcript); return }
-        isRunning = false
+        isRunning = false; level = 0
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
         request?.endAudio()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-            self.task?.cancel(); self.task = nil
-            done(self.transcript.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
+        finalWaiter = done
+        let ses = session
+        // The last words usually arrive within a fraction of a second. Never wait longer than this for them.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { if ses == self.session { self.deliverFinal() } }
     }
 
     func cancel() { if isRunning { stop { _ in } } }
 }
 
-// MARK: - Voice (Kokoro, with Apple voice as backup)
+// MARK: - Voice (ElevenLabs, then Kokoro, then Apple voice as last backup)
 
 final class Voice: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate {
     let port = 51723
     private var server: Process?
     private(set) var ready = false
+    /// Which voice engine the server is using ("elevenlabs" or "kokoro"). Keeps the saved short phrases apart.
+    private(set) var engine = "kokoro"
     private var player: AVAudioPlayer?
     private let backup = AVSpeechSynthesizer()
     private var onDone: (() -> Void)?
     var onReady: (() -> Void)?
     private var ackCache: [String: Data] = [:]
+    // Audio that was started early (while Claude was still writing the rest of the step).
+    private var pre: [String: Data] = [:]
+    private var preWaiting: [String: [(Data?) -> Void]] = [:]
+    private func preKey(_ t: String) -> String { "\(elVoice)|\(voiceChoice)|\(speedChoice)|\(t)" }
+    /// How loud the voice is right now (0...1). Drives the little meter in the top bar.
+    var level: Float {
+        guard let p = player, p.isPlaying else { return 0 }
+        p.updateMeters()
+        return pow(10, p.averagePower(forChannel: 0) / 20)
+    }
     // Said right after you stop talking. "Good question" only when you really asked a question.
     static let questionAcks = ["Good question. One second.", "Hmm, let me look.", "Ooh, okay. Let me see."]
     static let neutralAcks = ["Okay, let me see.", "Mm, okay.", "Alright, one moment.", "Hmm, okay."]
@@ -211,19 +368,22 @@ final class Voice: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate 
         let dir = supportDir.appendingPathComponent("phrases", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         for p in Voice.ackPhrases {
-            let key = "\(voiceChoice)|\(speedChoice)|\(p)"
+            let key = "\(elVoice)|\(voiceChoice)|\(speedChoice)|\(p)"
             if ackCache[key] != nil { continue }
-            let file = dir.appendingPathComponent("\(voiceChoice)-\(Int(speedChoice * 100))-\(p.filter { $0.isLetter }).wav")
-            if let d = try? Data(contentsOf: file) { ackCache[key] = d; continue }   // made on an earlier launch
+            func file(_ eng: String) -> URL {
+                let tag = eng == "kokoro" ? "" : "\(eng)-\(elVoice)-"   // Kokoro keeps its old file names
+                return dir.appendingPathComponent("\(tag)\(voiceChoice)-\(Int(speedChoice * 100))-\(p.filter { $0.isLetter }).wav")
+            }
+            if let d = try? Data(contentsOf: file(engine)) { ackCache[key] = d; continue }   // made on an earlier launch
             synth(p, urgent: false) { d in
-                if let d = d { self.ackCache[key] = d; try? d.write(to: file) }
+                if let d = d { self.ackCache[key] = d; try? d.write(to: file(self.engine)) }
             }
         }
     }
 
     func playAck(isQuestion: Bool, _ done: @escaping () -> Void) {
         let pool = isQuestion ? Voice.questionAcks : Voice.neutralAcks
-        let ready = pool.compactMap { ackCache["\(voiceChoice)|\(speedChoice)|\($0)"] }
+        let ready = pool.compactMap { ackCache["\(elVoice)|\(voiceChoice)|\(speedChoice)|\($0)"] }
         guard let d = ready.randomElement() else { done(); warmAcks(); return }
         play(d, text: "", done: done)
     }
@@ -231,9 +391,12 @@ final class Voice: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate 
     func start() {
         var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!)
         req.timeoutInterval = 1
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
             DispatchQueue.main.async {
-                if (resp as? HTTPURLResponse)?.statusCode == 200 { self.markReady() } else { self.launch() }
+                if (resp as? HTTPURLResponse)?.statusCode == 200 {
+                    if let b = data.flatMap({ String(data: $0, encoding: .utf8) }), b != "ok" { self.engine = b }
+                    self.markReady()
+                } else { self.launch() }
             }
         }.resume()
     }
@@ -252,7 +415,8 @@ final class Voice: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate 
         p.standardError = FileHandle.nullDevice
         out.fileHandleForReading.readabilityHandler = { h in
             if let s = String(data: h.availableData, encoding: .utf8), s.contains("READY") {
-                DispatchQueue.main.async { self.markReady() }
+                let eng = s.contains("elevenlabs") ? "elevenlabs" : "kokoro"
+                DispatchQueue.main.async { self.engine = eng; self.markReady() }
                 h.readabilityHandler = nil
             }
         }
@@ -265,13 +429,35 @@ final class Voice: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate 
     /// Turn text into audio. Gives nil when the voice model isn't ready (then the backup voice is used).
     func synth(_ text: String, urgent: Bool = true, _ cb: @escaping (Data?) -> Void) {
         guard ready else { cb(nil); return }
+        let k = preKey(text)
+        if let d = pre.removeValue(forKey: k) { cb(d); return }            // already made ahead of time
+        if preWaiting[k] != nil { preWaiting[k]!.append(cb); return }      // being made right now: wait for that one
+        request(text, urgent: urgent, cb)
+    }
+
+    /// Start making the audio for a sentence before it is needed. A later `synth` of the same text gets it at once.
+    func prefetch(_ text: String) {
+        let k = preKey(text)
+        guard ready, pre[k] == nil, preWaiting[k] == nil else { return }
+        preWaiting[k] = []
+        request(text, urgent: true) { d in
+            let waiters = self.preWaiting.removeValue(forKey: k) ?? []
+            if waiters.isEmpty { if let d = d { self.pre[k] = d } } else { waiters.forEach { $0(d) } }
+        }
+    }
+    /// Forget audio that was made ahead for an answer that was stopped.
+    func clearPrefetch() { pre = [:] }
+
+    private func request(_ text: String, urgent: Bool, _ cb: @escaping (Data?) -> Void) {
         var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!)
         req.httpMethod = "POST"
         req.timeoutInterval = 60
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["text": text, "voice": voiceChoice, "speed": speedChoice, "urgent": urgent])
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["text": text, "voice": voiceChoice, "el_voice": elVoice, "speed": speedChoice, "urgent": urgent])
         URLSession.shared.dataTask(with: req) { data, resp, _ in
-            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-            DispatchQueue.main.async { cb(ok ? data : nil) }
+            let r = resp as? HTTPURLResponse
+            let ok = r?.statusCode == 200
+            let eng = r?.value(forHTTPHeaderField: "X-Engine")
+            DispatchQueue.main.async { if let e = eng { self.engine = e }; cb(ok ? data : nil) }
         }.resume()
     }
 
@@ -279,7 +465,7 @@ final class Voice: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate 
         stop()
         onDone = done
         if let a = audio, let p = try? AVAudioPlayer(data: a) {
-            player = p; p.delegate = self; p.play()
+            player = p; p.delegate = self; p.isMeteringEnabled = true; p.play()
         } else {
             let u = AVSpeechUtterance(string: text)
             u.voice = AVSpeechSynthesisVoice.speechVoices().first { $0.language == "en-US" && $0.quality == .premium }
@@ -378,15 +564,18 @@ struct Mark { var shape: String; var x, y, w, h: CGFloat; var label: String; var
 /// (To act first and speak after, Claude simply acts before writing the step.)
 struct Step { var say: String; var marks: [Mark]; var sync: String = "after"; var draw: String = "" }
 
-enum ReplyEvent { case title(String), theme(String), step(Step), visual(String), useBoard, canvas(CGFloat, CGFloat, CGFloat) }
+enum ReplyEvent { case title(String), theme(String), step(Step), visual(String), useBoard, canvas(CGFloat, CGFloat, CGFloat)
+                  /// The words of a step whose drawing is still being written (so the voice can be made early).
+                  case earlySay(String) }
 
 final class ReplyParser {
     private var sentSteps = 0, sentTitle = false, sentVisual = false, sentTheme = false
     private var sentBoard = false, sentCanvas = false
+    private var earlySent = -1
     private static let canvasRe = re(#"<canvas\b([^>]*?)/?>"#)
     private(set) var totalSteps = 0
     /// Claude can write text, use a tool, then write more. Each message is parsed on its own.
-    func newMessage() { sentSteps = 0 }
+    func newMessage() { sentSteps = 0; earlySent = -1 }
     private static func re(_ p: String) -> NSRegularExpression { try! NSRegularExpression(pattern: p) }
     private static let titleRe = re(#"<title>([\s\S]*?)</title>"#)
     private static let stepRe = re(#"<step\b([^>]*)>([\s\S]*?)</step>"#)
@@ -421,7 +610,8 @@ final class ReplyParser {
             if let x = a["x"], let y = a["y"] { out.append(.canvas(x, y, a["w"] ?? 0)) }
         }
         let nsText = text as NSString
-        let steps: [(attrs: String, body: String)] = Self.stepRe.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        let stepMatches = Self.stepRe.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        let steps: [(attrs: String, body: String)] = stepMatches
             .map { (nsText.substring(with: $0.range(at: 1)), nsText.substring(with: $0.range(at: 2))) }
         while sentSteps < steps.count {
             let body = steps[sentSteps].body
@@ -446,6 +636,16 @@ final class ReplyParser {
             }
             if !say.isEmpty || !marks.isEmpty { totalSteps += 1; out.append(.step(Step(say: say, marks: marks, sync: sync,
                                                                                          draw: groups(Self.drawRe, body).joined(separator: "\n")))) }
+        }
+        // A step that is still being written (usually its drawing): its words are already complete, pass them on.
+        if earlySent < steps.count {
+            let tailFrom = stepMatches.last.map { $0.range.location + $0.range.length } ?? 0
+            let tail = nsText.substring(from: tailFrom)
+            if tail.contains("<step"), let say = groups(Self.sayRe, tail).first {
+                earlySent = steps.count
+                let words = clean(say).replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+                if !words.isEmpty { out.append(.earlySay(words)) }
+            }
         }
         if !sentVisual, var v = groups(Self.visualRe, text).first {
             sentVisual = true
@@ -819,24 +1019,62 @@ final class TopBarView: NSView {
     var text = ""
     var counter = ""
     var onClick: (() -> Void)?
+    var onBoard: (() -> Void)?
+    var onTuck: (() -> Void)?
+    var onPop: (() -> Void)?
+    var onDrag: ((NSPoint) -> Void)?      // new bottom-left corner of the window while dragging
+    var onDrop: (() -> Void)?
+    /// true = folded into the little tab at the top of the screen.
+    var tucked = false
+    /// true = stuck to the top edge of the screen (flat on top, round below).
+    var docked = true
+    var hovering = false { didSet { needsDisplay = true } }
+    static let tabSize = NSSize(width: 92, height: 26)
+    private var downMouse = NSPoint.zero, downOrigin = NSPoint.zero
+    private var dragging = false
+    private var boardChip = NSRect.zero, tuckChip = NSRect.zero, quitChip = NSRect.zero
     var phase: CGFloat = 0
     override var isFlipped: Bool { true }
     static let maxTextW: CGFloat = 640
 
+    /// How loud the microphone (while you talk) or the voice (while Sulehri talks) is right now, 0...1.
+    var level: CGFloat = 0
+    /// Read-along: how many characters of `text` have been spoken so far (-1 = show all the text the same).
+    var spoken = -1
+    private var shift = 0            // characters cut from the start when the text was too long
+    /// Room for the meter on the left, and for the counter + stop button on the right when they are shown.
+    var sideW: CGFloat { (mode == .thinking || mode == .speaking || !counter.isEmpty) ? 184 : (mode == .idle ? 205 : 72) }
+    static let textX: CGFloat = 50
+
     var attributed: NSAttributedString {
         let p = NSMutableParagraphStyle(); p.lineSpacing = 2
-        return NSAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: 15, weight: .medium), .foregroundColor: Palette.text, .paragraphStyle: p])
+        let a = NSMutableAttributedString(string: text, attributes: [
+            .font: roundFont(15, .medium), .foregroundColor: Palette.text, .paragraphStyle: p])
+        if mode == .speaking, spoken >= 0 {
+            // Words already spoken are bright, the words still to come are dim, so you can read along.
+            let ns = text as NSString
+            var n = min(max(0, spoken - shift), ns.length)
+            if n > 0, n < ns.length {        // light up whole words
+                let r = ns.range(of: " ", options: [], range: NSRange(location: n, length: ns.length - n))
+                n = r.location == NSNotFound ? ns.length : r.location
+            }
+            if n < ns.length {
+                a.addAttribute(.foregroundColor, value: Palette.text.withAlphaComponent(0.45), range: NSRange(location: n, length: ns.length - n))
+            }
+        }
+        return a
     }
     static let maxTextH: CGFloat = 210     // about 10 lines; after that the oldest words scroll away
     private func height(_ str: String) -> NSRect {
         let p = NSMutableParagraphStyle(); p.lineSpacing = 2
-        return NSAttributedString(string: str, attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .medium), .paragraphStyle: p])
+        return NSAttributedString(string: str, attributes: [.font: roundFont(15, .medium), .paragraphStyle: p])
             .boundingRect(with: NSSize(width: TopBarView.maxTextW, height: 5000), options: [.usesLineFragmentOrigin, .usesFontLeading])
     }
     /// Sizes the bar to fit the whole text. If it is very long, keeps the newest words visible.
     func fit() -> NSSize {
         var r = height(text)
+        let fullLength = (text as NSString).length
+        shift = 0
         if r.height > TopBarView.maxTextH {
             let words = text.split(separator: " ")
             var lo = 1, hi = words.count - 1          // how many of the oldest words to drop
@@ -846,39 +1084,191 @@ final class TopBarView: NSView {
             }
             text = "… " + words[lo...].joined(separator: " ")
             r = height(text)
+            shift = fullLength - (text as NSString).length
         }
-        return NSSize(width: min(TopBarView.maxTextW, ceil(r.width)) + 150, height: max(40, ceil(r.height) + 20))
+        return NSSize(width: min(TopBarView.maxTextW, ceil(r.width) + 2) + sideW, height: max(48, ceil(r.height) + 26))
+    }
+
+    /// A round little face. It blinks, and its mouth follows the voice.
+    private func drawBuddy(center: NSPoint, r: CGFloat, color c: NSColor) {
+        let bob = mode == .thinking ? 1.6 * sin(phase * 2.4) : 0
+        let at = NSPoint(x: center.x, y: center.y + bob)
+        let lv = (mode == .listening || mode == .speaking) ? max(0, min(1, level)) : 0
+        let rr = r * (1 + 0.14 * lv)
+        NSGraphicsContext.saveGraphicsState()
+        let sh = NSShadow(); sh.shadowColor = c.withAlphaComponent(0.8); sh.shadowBlurRadius = 5 + 8 * lv; sh.set()
+        c.setFill()
+        NSBezierPath(ovalIn: NSRect(x: at.x - rr, y: at.y - rr, width: rr * 2, height: rr * 2)).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        Palette.bg.withAlphaComponent(1).setFill()
+        let blink = phase.truncatingRemainder(dividingBy: 11) > 10.6
+        let eyeH: CGFloat = blink ? rr * 0.09 : rr * 0.36
+        for side in [CGFloat(-1), 1] {
+            NSBezierPath(ovalIn: NSRect(x: at.x + side * rr * 0.36 - rr * 0.13, y: at.y - rr * 0.14 - eyeH / 2,
+                                        width: rr * 0.26, height: eyeH)).fill()
+        }
+        if lv > 0.12 && mode == .speaking {
+            NSBezierPath(ovalIn: NSRect(x: at.x - rr * 0.2, y: at.y + rr * 0.22, width: rr * 0.4, height: rr * 0.5 * lv)).fill()
+        } else {
+            let smile = NSBezierPath()
+            smile.move(to: NSPoint(x: at.x - rr * 0.28, y: at.y + rr * 0.3))
+            smile.curve(to: NSPoint(x: at.x + rr * 0.28, y: at.y + rr * 0.3),
+                        controlPoint1: NSPoint(x: at.x - rr * 0.14, y: at.y + rr * 0.56),
+                        controlPoint2: NSPoint(x: at.x + rr * 0.14, y: at.y + rr * 0.56))
+            smile.lineWidth = max(1, rr * 0.13); smile.lineCapStyle = .round
+            Palette.bg.withAlphaComponent(1).setStroke(); smile.stroke()
+        }
+    }
+
+    private func chevron(center: NSPoint, up: Bool, color: NSColor) {
+        let d: CGFloat = up ? -1 : 1
+        let p = NSBezierPath()
+        p.move(to: NSPoint(x: center.x - 5, y: center.y - 2.5 * d))
+        p.line(to: NSPoint(x: center.x, y: center.y + 2.5 * d))
+        p.line(to: NSPoint(x: center.x + 5, y: center.y - 2.5 * d))
+        p.lineWidth = 2.2; p.lineCapStyle = .round; p.lineJoinStyle = .round
+        color.setStroke(); p.stroke()
+    }
+
+    private func fillCard(_ path: NSBezierPath) {
+        // A soft top-to-bottom shine, so it looks round and not flat.
+        let top = Palette.bg.blended(withFraction: 0.1, of: .white) ?? Palette.bg
+        NSGradient(starting: top, ending: Palette.bg)?.draw(in: path, angle: 90)
+    }
+
+    private func hangingShape(width w: CGFloat, height h: CGFloat, radius r: CGFloat) -> NSBezierPath {
+        // Starts a little above the view, so no line or gap shows along the top edge.
+        let p = NSBezierPath()
+        p.move(to: NSPoint(x: 1, y: -2))
+        p.line(to: NSPoint(x: w - 1, y: -2))
+        p.line(to: NSPoint(x: w - 1, y: h - 1 - r))
+        p.appendArc(from: NSPoint(x: w - 1, y: h - 1), to: NSPoint(x: w - 1 - r, y: h - 1), radius: r)
+        p.appendArc(from: NSPoint(x: 1, y: h - 1), to: NSPoint(x: 1, y: h - 1 - r), radius: r)
+        p.close()
+        return p
+    }
+
+    private func drawTab() {
+        // Flat on top (it hangs from the top of the screen), very round below.
+        let w = bounds.width, h = bounds.height - (hovering ? 0 : 3)
+        let p = hangingShape(width: w, height: h, radius: 15)
+        fillCard(p)
+        Palette.line.setStroke(); p.lineWidth = 1.2; p.stroke()
+        drawBuddy(center: NSPoint(x: 28, y: h / 2 - 0.5), r: 8, color: modeColor(.idle))
+        chevron(center: NSPoint(x: w - 28, y: h / 2 + (hovering ? 1 : 0)), up: false, color: Palette.text.withAlphaComponent(hovering ? 1 : 0.75))
+    }
+
+    private func chip(_ rect: NSRect) {
+        Palette.line.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2).fill()
     }
 
     override func draw(_ dirty: NSRect) {
-        let box = bounds.insetBy(dx: 1, dy: 1)
-        let path = NSBezierPath(roundedRect: box, xRadius: min(20, box.height / 2), yRadius: min(20, box.height / 2))
-        Palette.bg.setFill(); path.fill()
-        Palette.line.setStroke(); path.lineWidth = 1; path.stroke()
+        boardChip = .zero; tuckChip = .zero; quitChip = .zero
+        if tucked { drawTab(); return }
+        let box = bounds.insetBy(dx: 1.5, dy: 1.5)
+        let radius = min(24, box.height / 2)
+        let path = docked ? hangingShape(width: bounds.width, height: bounds.height, radius: radius)
+                          : NSBezierPath(roundedRect: box, xRadius: radius, yRadius: radius)
+        fillCard(path)
         let c = modeColor(mode)
-        let pulse = mode == .speaking || mode == .listening ? 0.6 + 0.4 * sin(phase * 3) : 1
-        NSGraphicsContext.saveGraphicsState()
-        let sh = NSShadow(); sh.shadowColor = c; sh.shadowBlurRadius = 6; sh.set()
-        c.withAlphaComponent(pulse).setFill()
-        NSBezierPath(ovalIn: NSRect(x: 18, y: bounds.midY - 5, width: 10, height: 10)).fill()
-        NSGraphicsContext.restoreGraphicsState()
-        let textH = bounds.height - 20
-        attributed.draw(with: NSRect(x: 40, y: 10, width: bounds.width - 150, height: textH),
+        c.withAlphaComponent(0.55).setStroke(); path.lineWidth = 1.5; path.stroke()
+        drawBuddy(center: NSPoint(x: 27, y: bounds.midY), r: 12, color: c)
+        guard dirty.maxX > TopBarView.textX else { return }      // only the face needed a redraw
+        let textH = bounds.height - 26
+        attributed.draw(with: NSRect(x: TopBarView.textX, y: 13, width: bounds.width - sideW + 2, height: textH + 4),
                         options: [.usesLineFragmentOrigin, .usesFontLeading])
-        let hint = (mode == .thinking || mode == .speaking) ? (counter.isEmpty ? "■ stop" : counter + "  ■ stop") : counter
-        if !hint.isEmpty {
-            let a = NSAttributedString(string: hint, attributes: [
+        var right = bounds.width - 12
+        if mode == .idle {
+            // Quit button (a small power sign).
+            quitChip = NSRect(x: right - 28, y: bounds.midY - 14, width: 28, height: 28)
+            chip(quitChip)
+            let q = NSPoint(x: quitChip.midX, y: quitChip.midY + 0.5)
+            let ring = NSBezierPath()
+            ring.appendArc(withCenter: q, radius: 6, startAngle: -55, endAngle: 235)   // open at the top
+            ring.move(to: NSPoint(x: q.x, y: q.y - 8)); ring.line(to: NSPoint(x: q.x, y: q.y - 1.5))
+            ring.lineWidth = 2; ring.lineCapStyle = .round
+            NSColor(hex: 0xFF8A75).setStroke(); ring.stroke()
+            right = quitChip.minX - 7
+            tuckChip = NSRect(x: right - 28, y: bounds.midY - 14, width: 28, height: 28)
+            chip(tuckChip)
+            chevron(center: NSPoint(x: tuckChip.midX, y: tuckChip.midY), up: true, color: Palette.text)
+            right = tuckChip.minX - 7
+            let a = NSAttributedString(string: "board", attributes: [
+                .font: roundFont(11.5, .semibold), .foregroundColor: Palette.text.withAlphaComponent(0.9)])
+            let sz = a.size()
+            boardChip = NSRect(x: right - sz.width - 20, y: bounds.midY - 14, width: sz.width + 20, height: 28)
+            chip(boardChip)
+            a.draw(at: NSPoint(x: boardChip.minX + 10, y: boardChip.midY - sz.height / 2))
+            right = boardChip.minX - 9
+        }
+        if mode == .thinking || mode == .speaking {
+            // A small "stop" button (the whole bar is clickable).
+            let a = NSAttributedString(string: "■ stop", attributes: [
+                .font: roundFont(11.5, .semibold), .foregroundColor: Palette.text.withAlphaComponent(0.9)])
+            let sz = a.size()
+            let r = NSRect(x: right - sz.width - 20, y: bounds.midY - 13, width: sz.width + 20, height: 26)
+            chip(r)
+            a.draw(at: NSPoint(x: r.minX + 10, y: r.midY - sz.height / 2))
+            right = r.minX - 9
+        }
+        if !counter.isEmpty {
+            let a = NSAttributedString(string: counter, attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold), .foregroundColor: Palette.muted])
-            a.draw(at: NSPoint(x: bounds.width - 18 - a.size().width, y: bounds.midY - a.size().height / 2))
+            a.draw(at: NSPoint(x: right - a.size().width, y: bounds.midY - a.size().height / 2))
         }
     }
-    override func mouseDown(with e: NSEvent) { onClick?() }
+
+    // A click and a drag start the same way: it is a drag once the mouse moves a few points.
+    override func mouseDown(with e: NSEvent) {
+        downMouse = NSEvent.mouseLocation; downOrigin = window?.frame.origin ?? .zero; dragging = false
+    }
+    override func mouseDragged(with e: NSEvent) {
+        let m = NSEvent.mouseLocation
+        if !dragging, hypot(m.x - downMouse.x, m.y - downMouse.y) < 4 { return }
+        if !dragging { dragging = true; NSCursor.closedHand.set(); Sounds.shared.play(.grab, volume: 0.4) }
+        onDrag?(NSPoint(x: downOrigin.x + m.x - downMouse.x, y: downOrigin.y + m.y - downMouse.y))
+    }
+    override func mouseUp(with e: NSEvent) {
+        if dragging {
+            dragging = false; NSCursor.arrow.set(); Sounds.shared.play(.drop, volume: 0.45); onDrop?()
+            return
+        }
+        let p = convert(e.locationInWindow, from: nil)
+        if tucked { onPop?() }
+        else if quitChip.contains(p) { NSApp.terminate(nil) }
+        else if tuckChip.contains(p) { onTuck?() }
+        else if boardChip.contains(p) { Sounds.shared.play(.hover, volume: 0.5); onBoard?() }
+        else if mode != .idle { onClick?() }
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+    override func mouseEntered(with e: NSEvent) {
+        hovering = true
+        if tucked { Sounds.shared.play(.hover, volume: 0.28, gap: 0.5) }
+    }
+    override func mouseExited(with e: NSEvent) { hovering = false }
     override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
 }
 
+func roundFont(_ size: CGFloat, _ weight: NSFont.Weight) -> NSFont {
+    let base = NSFont.systemFont(ofSize: size, weight: weight)
+    return base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? base
+}
+
 final class TopBar: NSPanel {
-    let view = TopBarView(frame: NSRect(x: 0, y: 0, width: 300, height: 40))
+    let view = TopBarView(frame: NSRect(x: 0, y: 0, width: 300, height: 48))
     private var hideToken = 0
+    /// Gives the text to show when the little tab is clicked (the last answer).
+    var recall: (() -> String)?
+    private var lastText = ""
+    // Where you dragged it: middle of the bar compared to the middle of the screen, and distance below the top.
+    private var offX: CGFloat = CGFloat(setting("barX", 0.0))
+    private var offTop: CGFloat = CGFloat(setting("barDrop", 0.0))   // 0 = stuck to the top
+
     init() {
         super.init(contentRect: view.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isOpaque = false; backgroundColor = .clear; hasShadow = true
@@ -887,27 +1277,106 @@ final class TopBar: NSPanel {
         sharingType = .none
         contentView = view
         alphaValue = 0
+        view.onPop = { [weak self] in self?.popOut() }
+        view.onTuck = { [weak self] in Sounds.shared.play(.tuck, volume: 0.5); self?.tuck() }
+        view.onDrag = { [weak self] o in self?.drag(to: o) }
+        view.onDrop = { [weak self] in self?.dropped() }
     }
+
+    // macOS must not push the window down below the menu bar.
+    override func constrainFrameRect(_ r: NSRect, to screen: NSScreen?) -> NSRect { r }
+
+    private func screenNow() -> NSScreen {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main!
+    }
+    /// The place for a bar (or the tab) of this size, kept fully on the screen.
+    private func place(_ size: NSSize, tab: Bool) -> NSRect {
+        let vf = screenNow().visibleFrame
+        let x = max(vf.minX + 4, min(vf.midX + offX - size.width / 2, vf.maxX - size.width - 4))
+        let top = screenNow().frame.maxY            // the real top edge of the screen, over the menu bar
+        let docked = tab || offTop <= 0
+        view.docked = docked
+        let y = docked ? top - size.height : max(vf.minY + 4, min(top - offTop - size.height, top - size.height))
+        return NSRect(x: round(x), y: round(y), width: size.width, height: size.height)
+    }
+    /// A bouncy move: it goes a little past the target, then settles.
+    private func spring(to f: NSRect) {
+        NSAnimationContext.runAnimationGroup({
+            $0.duration = 0.34
+            $0.timingFunction = CAMediaTimingFunction(controlPoints: 0.28, 1.45, 0.5, 1)
+            animator().alphaValue = 1
+            animator().setFrame(f, display: true)
+        }, completionHandler: { self.invalidateShadow() })
+    }
+
+    private func drag(to origin: NSPoint) {
+        hideToken += 1                              // don't fold away while you are holding it
+        let vf = screenNow().visibleFrame
+        if view.tucked {                            // the tab only slides along the top
+            setFrameOrigin(NSPoint(x: max(vf.minX + 4, min(origin.x, vf.maxX - frame.width - 4)), y: screenNow().frame.maxY - frame.height))
+        } else {
+            setFrameOrigin(NSPoint(x: max(vf.minX + 4, min(origin.x, vf.maxX - frame.width - 4)),
+                                   y: max(vf.minY + 4, min(origin.y, screenNow().frame.maxY - frame.height))))
+            view.docked = screenNow().frame.maxY - frame.maxY < 2
+            view.needsDisplay = true
+        }
+        offX = frame.midX - vf.midX
+        if !view.tucked { offTop = screenNow().frame.maxY - frame.maxY }
+    }
+    private func dropped() {
+        if abs(offX) < 28 { offX = 0 }              // snaps back to the middle
+        if offTop < 40 { offTop = 0 }                // and sticks to the top
+        defaults.set(Double(offX), forKey: "barX"); defaults.set(Double(offTop), forKey: "barDrop")
+        spring(to: place(frame.size, tab: view.tucked))
+        view.needsDisplay = true
+    }
+
     func show(_ mode: Mode, _ text: String, counter: String = "") {
         hideToken += 1
+        lastText = text
+        let wasOpen = alphaValue > 0.01 && !view.tucked
+        view.tucked = false
         view.mode = mode; view.text = text; view.counter = counter
-        let size = view.fit()
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main!
-        let vf = screen.visibleFrame
-        let wasVisible = alphaValue > 0.01
-        let newFrame = NSRect(x: round(vf.midX - size.width / 2), y: vf.maxY - size.height - 8, width: size.width, height: size.height)
-        setFrame(newFrame, display: true)   // no blocking animation: the text updates many times a second while you talk
+        view.spoken = -1
+        let newFrame = place(view.fit(), tab: false)
         view.needsDisplay = true
         orderFrontRegardless()
-        if !wasVisible { NSAnimationContext.runAnimationGroup { $0.duration = 0.25; animator().alphaValue = 1 } }
+        if wasOpen {
+            // No animation while it is already open: the text updates many times a second while you talk.
+            setFrame(newFrame, display: true)
+            invalidateShadow()
+        } else {
+            if alphaValue <= 0.01 { setFrame(newFrame.offsetBy(dx: 0, dy: view.docked ? 14 : 10), display: true) }
+            spring(to: newFrame)
+        }
     }
+
+    /// Clicking the tab: bring the last answer back out. It stays until you fold it away.
+    func popOut() {
+        Sounds.shared.play(.pop, volume: 0.55)
+        let remembered = recall?() ?? ""
+        let keep = lastText
+        show(.idle, remembered.isEmpty ? keep : remembered)
+        lastText = keep
+    }
+
+    /// Fold into the little tab that hangs from the top of the screen.
+    func tuck() {
+        hideToken += 1
+        view.tucked = true; view.mode = .idle; view.hovering = false
+        view.needsDisplay = true
+        orderFrontRegardless()
+        spring(to: place(TopBarView.tabSize, tab: true))
+    }
+
     func hide(after secs: Double = 0) {
         hideToken += 1
         let t = hideToken
         DispatchQueue.main.asyncAfter(deadline: .now() + secs) {
             guard t == self.hideToken else { return }
-            NSAnimationContext.runAnimationGroup { $0.duration = 0.4; self.animator().alphaValue = 0 }
+            if self.view.hovering && secs > 0 { self.hide(after: 2); return }   // you are looking at it: wait
+            self.tuck()
         }
     }
 }
@@ -1340,9 +1809,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var pointTarget: NSPoint?
     var strokes: [Stroke] = []
 
-    // Hotkey (hold Control + Option)
+    // Hotkey (hold the talk keys)
     var holdStart: Date?
     var holdBlocked = false
+
+    // "Record my own shortcut…": remember the biggest set of keys held, save it when they're all let go.
+    var recordingKeys = false
+    var recordedKeys: CGEventFlags = []
+    var recordStart = Date()
+    @objc func startRecordingKeys() {
+        holdStart = nil; if listener.isRunning { listener.cancel() }
+        recordingKeys = true; recordedKeys = []; recordStart = Date()
+        topBar.show(.idle, "Hold the keys you want for talking (for example fn + Control), then let go.")
+    }
+    func recordKeys(_ mods: CGEventFlags) {
+        if mods.rawValue & ~recordedKeys.rawValue != 0 { recordedKeys.formUnion(mods) }
+        if !mods.isEmpty { return }
+        if recordedKeys.isEmpty {
+            if Date().timeIntervalSince(recordStart) > 15 { recordingKeys = false; topBar.show(.idle, "Shortcut not changed."); topBar.hide(after: 3) }
+            return
+        }
+        recordingKeys = false
+        let count = [CGEventFlags.maskSecondaryFn, .maskControl, .maskAlternate, .maskShift, .maskCommand].filter { recordedKeys.contains($0) }.count
+        if count < 2 {
+            topBar.show(.idle, "Please use at least two keys together, like fn + Control. Shortcut not changed.")
+        } else {
+            talkKeys = recordedKeys
+            rebuildMenu()
+            topBar.show(.idle, "Done. Now hold \(talkLabel) to talk.")
+        }
+        topBar.hide(after: 4)
+    }
+    @objc func pickTalkKeys(_ s: NSMenuItem) {
+        talkKeys = CGEventFlags(rawValue: s.representedObject as! UInt64)
+        rebuildMenu()
+        topBar.show(.idle, "Now hold \(talkLabel) to talk."); topBar.hide(after: 3)
+    }
 
     // Laser pointer while you hold the keys
     var laserLive: [(NSPoint, Date)] = []
@@ -1373,11 +1875,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var audioWaiters: [Int: (Data?) -> Void] = [:]
     var audioAsked: Set<Int> = []
     var busy = false
+    /// The piece of speech playing right now: when it started, how long it is, and which characters of the step it covers.
+    var speakInfo: (start: Date, secs: Double, offset: Int, length: Int)?
+    var spokenEnd = 0
 
     func applicationDidFinishLaunching(_ n: Notification) {
         setupMenu()
         requestPermissions()
         signal(SIGPIPE, SIG_IGN)
+        _ = Sounds.shared
         // Without this, macOS "App Nap" slows Sulehri and its voice down because it has no Dock icon.
         napBlocker = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical, .idleSystemSleepDisabled],
                                                            reason: "Sulehri speaks and draws in real time")
@@ -1385,6 +1891,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // post "com.umer.sulehri.ask" with {"text": ...} to ask a question without speaking.
         if setting("testHook", false) { DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.umer.sulehri.ask"), object: nil, queue: .main) { [weak self] n in
             if let t = n.userInfo?["text"] as? String { self?.ask(t) }
+        }
+        // Post "com.umer.sulehri.snap" with {"path": ...} to save a picture of the screen WITH Sulehri's own
+        // drawings in it (they are normally hidden from screen capture). Used for portfolio screenshots.
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.umer.sulehri.snap"), object: nil, queue: .main) { n in
+            guard let path = n.userInfo?["path"] as? String else { return }
+            tlog("snap: screen access \(CGPreflightScreenCaptureAccess()) -> \(path)")
+            let wins = NSApp.windows.map { ($0, $0.sharingType) }
+            wins.forEach { $0.0.sharingType = .readOnly }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                DispatchQueue.global().async {
+                    // Optional {"rect": "x,y,w,h"} (points, from the top-left of the screen) captures only that part.
+                    let rect = n.userInfo?["rect"] as? String
+                    runTool("/usr/sbin/screencapture", ["-x"] + (rect.map { ["-R", $0] } ?? []) + ["-t", "png", path])
+                    DispatchQueue.main.async { wins.forEach { $0.0.sharingType = $0.1 }; tlog("snap: saved \(FileManager.default.fileExists(atPath: path))") }
+                }
+            }
+        }
+        // Post "com.umer.sulehri.stop" to stop the current answer.
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.umer.sulehri.stop"), object: nil, queue: .main) { [weak self] _ in
+            self?.stopAnswer(); self?.topBar.hide()
+        }
+        // Post "com.umer.sulehri.listen" with {"on": "1"} / {"on": "0"} to start / stop listening, like holding the talk keys.
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.umer.sulehri.listen"), object: nil, queue: .main) { [weak self] n in
+            guard let self = self else { return }
+            if n.userInfo?["on"] as? String == "1" { if !self.listener.isRunning { self.startListening() } }
+            else if self.listener.isRunning { self.stopListening() }
         } }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.claude.warm() }   // ready before the first question
         voice.onReady = { [weak self] in self?.voice.warmAcks() }
@@ -1395,8 +1927,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         topBar.view.onClick = { [weak self] in
             guard let self = self else { return }
-            if self.busy || self.playing { self.interrupt() } else { self.board.toggle() }
+            if self.busy || self.playing { self.interrupt() }
         }
+        topBar.view.onBoard = { [weak self] in self?.board.toggle() }
+        topBar.recall = { [weak self] in self?.steps.map { $0.say }.joined(separator: " ") ?? "" }
         board.onMessage = { [weak self] m in self?.boardMessage(m) }
         board.call("setChat", setting("chatOpen", false))
         refreshColors(force: true)
@@ -1411,7 +1945,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             topBar.show(.idle, "Please allow Screen Recording for Sulehri in System Settings, then choose ✨ → Restart Sulehri.")
             topBar.hide(after: 15)
         } else {
-            topBar.show(.idle, "Hi, I'm Sulehri. Hold Control + Option and ask me anything.")
+            topBar.show(.idle, "Hi, I'm Sulehri. Hold \(talkLabel) and ask me anything.")
             topBar.hide(after: 6)
         }
     }
@@ -1497,13 +2031,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         topBar.view.phase += 0.05
         frame += 1
         if cursor.view.mode != .idle, frame % 2 == 0 { cursor.view.needsDisplay = true }
-        if topBar.alphaValue > 0, frame % 4 == 0, topBar.view.mode == .speaking || topBar.view.mode == .listening { topBar.view.needsDisplay = true }
+        // The meter in the top bar follows the microphone while you talk, and the voice while Sulehri talks.
+        let tv = topBar.view
+        if topBar.alphaValue > 0, tv.mode == .idle, frame % 8 == 0 { tv.needsDisplay = true }   // the face blinks
+        if topBar.alphaValue > 0, tv.mode != .idle {
+            let target = CGFloat(min(1, listener.isRunning ? listener.level * 9 : voice.level * 3.2))
+            tv.level += (target - tv.level) * (target > tv.level ? 0.5 : 0.18)
+            if let si = speakInfo, tv.mode == .speaking {
+                let f = min(1, max(0, (now.timeIntervalSince(si.start) + 0.12) / max(0.2, si.secs)))
+                tv.spoken = si.offset + Int(Double(si.length) * f)
+            }
+            if frame % 2 == 0 { tv.setNeedsDisplay(NSRect(x: 0, y: 0, width: TopBarView.textX, height: tv.bounds.height)) }
+            if frame % 6 == 0, tv.mode == .speaking { tv.needsDisplay = true }
+        }
     }
 
-    // Hold Control + Option (and nothing else) to talk. No extra permissions needed.
+    // Hold the talk keys (default fn + Control, and nothing else) to talk. No extra permissions needed.
     func checkHotkey(_ now: Date) {
         let f = CGEventSource.flagsState(.combinedSessionState)
-        let held = f.contains(.maskControl) && f.contains(.maskAlternate) && !f.contains(.maskCommand) && !f.contains(.maskShift)
+        let mods = f.intersection(talkModifierMask)
+        if recordingKeys { recordKeys(mods); return }
+        let held = mods == talkKeys
         let sinceKey = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
         if held {
             if holdStart == nil {
@@ -1524,7 +2072,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Hold Control alone = eraser. Move it over any drawing on the screen to rub it out.
-        let ctrlOnly = f.contains(.maskControl) && !f.contains(.maskAlternate) && !f.contains(.maskCommand) && !f.contains(.maskShift)
+        let ctrlOnly = mods == .maskControl
         if ctrlOnly {
             if eraseStart == nil { eraseStart = now; eraseBlocked = false }
             let heldFor = now.timeIntervalSince(eraseStart!)
@@ -1537,7 +2085,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if erasing {
             let m = NSEvent.mouseLocation
             eraser.follow(m)
-            ink.erase(at: m, radius: EraserView.radius)
+            if ink.erase(at: m, radius: EraserView.radius) > 0 { Sounds.shared.play(.erase, volume: 0.35, gap: 0.08) }
             let cf = canvas.panel.frame
             if canvas.panel.isVisible, frame % 2 == 0, cf.insetBy(dx: -EraserView.radius, dy: -EraserView.radius).contains(m) {
                 canvas.call("eraseAt", m.x - cf.minX, cf.maxY - m.y, EraserView.radius)
@@ -1553,7 +2101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         strokes = []
         topBar.show(.idle, "Stopped. Keep holding to tell me what to do instead.")
         topBar.hide(after: 3)
-        NSSound(named: "Pop")?.play()
+        Sounds.shared.play(.stop)
     }
 
     // MARK: Listening
@@ -1573,7 +2121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try listener.start()
             cursor.view.mode = .listening
             topBar.show(.listening, "Listening…")
-            NSSound(named: "Tink")?.play()
+            Sounds.shared.play(.listen)
         } catch {
             holdBlocked = true
             topBar.show(.idle, "I can't hear you. Allow Microphone and Speech Recognition in System Settings → Privacy & Security.")
@@ -1587,9 +2135,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self = self else { return }
             if text.isEmpty {
                 self.cursor.view.mode = .idle
-                self.topBar.show(.idle, "I didn't hear anything. Hold Control + Option while you talk.")
+                self.topBar.show(.idle, "I didn't hear anything. Hold \(talkLabel) while you talk.")
                 self.topBar.hide(after: 3)
-            } else { self.ask(text, shot: self.listenShot, trail: self.laserAll) }
+                Sounds.shared.play(.error, volume: 0.4)
+            } else {
+                Sounds.shared.play(.sent, volume: 0.45)
+                self.ask(text, shot: self.listenShot, trail: self.laserAll)
+            }
         }
     }
 
@@ -1662,6 +2214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func ask(_ question: String, shot given: Shot? = nil, trail: [NSPoint] = []) {
         refreshColors()   // follow the wallpaper if it changed
         stopAnswer()
+        voice.clearPrefetch()
         gen += 1
         let g = gen
         busy = true
@@ -1744,6 +2297,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             canvas.hideOverlay()
             board.call("setVisual", html); record?["visual"] = html
             if autoBoard { board.show() }
+        case .earlySay(let t):
+            // The words of the next step are complete but Claude is still writing its drawing: start making the voice now.
+            guard !synthBusy, synthCursor >= utters.count,
+                  let first = makeUtters(step: steps.count, say: t).first, !first.text.isEmpty else { break }
+            tlog("early voice for step \(steps.count + 1)")
+            voice.prefetch(first.text)
         case .step(let s):
             tlog("step \(steps.count + 1) arrived (\(s.say.split(separator: " ").count) words, \(s.marks.count) marks)")
             steps.append(s)
@@ -1844,6 +2403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stepStarted = u.step + 1
             draw("speakStep", u.step + 1)
             topBar.show(.speaking, s.say, counter: "\(u.step + 1)/\(max(steps.count, u.step + 1))\(streamDone ? "" : "+")")
+            topBar.view.spoken = 0; speakInfo = nil; spokenEnd = 0
             if s.marks.isEmpty, strokes.isEmpty { pointTarget = nil }
         }
         withAudio(i) { data in
@@ -1853,6 +2413,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if self.useBoard { if autoBoard { self.board.show() } } else { self.canvas.showOverlay(in: self.canvasRect()) }
             }
             let secs = data.map { Double(max(0, $0.count - 44)) / 48000.0 } ?? Double(u.text.split(separator: " ").count) * 0.45
+            // Read-along: which part of the step's text this piece of speech covers.
+            let sayNS = s.say as NSString
+            let from = min(self.spokenEnd, sayNS.length)
+            var part = sayNS.range(of: u.text, options: [], range: NSRange(location: from, length: sayNS.length - from))
+            if part.location == NSNotFound { part = NSRange(location: from, length: min((u.text as NSString).length, sayNS.length - from)) }
+            self.speakInfo = (Date(), secs, part.location, part.length)
+            self.spokenEnd = part.location + part.length
             // While each sentence is being said, draw what it talks about (on the screen or the board) and make its marks.
             for c in u.cues {
                 let fire = {
@@ -1879,6 +2446,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let endOfStep = i + 1 >= self.utters.count || self.utters[i + 1].first
             let finish = {
+                self.speakInfo = nil
+                self.topBar.view.spoken = self.spokenEnd
                 if endOfStep { self.stepFinished = u.step + 1 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + (endOfStep ? 0.3 : 0.08)) {
                     guard g == self.gen else { return }
@@ -1913,8 +2482,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         playing = false; busy = false
         cursor.view.mode = .idle
         board.call("finish")
+        Sounds.shared.play(.done, volume: 0.45)
         canvas.hideOverlay(after: 25)     // leave the sketch up for a while, then fade it away
-        topBar.show(.idle, "Done. Hold Control + Option to ask me more.")
+        topBar.show(.idle, "Done. Hold \(talkLabel) to ask me more.")
         topBar.hide(after: 4)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             guard g == self.gen else { return }
@@ -1930,6 +2500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         saveRecord()
         busy = false; playing = false
         cursor.view.mode = .idle
+        Sounds.shared.play(.error, volume: 0.45)
         topBar.show(.idle, "Sorry: \(msg)")
         topBar.hide(after: 8)
         board.call("finish")
@@ -1942,6 +2513,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         claude.cancel()
         voice.stop()
         strokes = []
+        speakInfo = nil
         ink.clear(fade: true)
         pointTarget = nil
         if busy { board.call("finish") }
@@ -2012,24 +2584,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func rebuildMenu() {
         let m = NSMenu()
-        m.addItem(withTitle: "Hold ⌃ Control + ⌥ Option to talk", action: nil, keyEquivalent: "")
+        m.addItem(withTitle: "Hold \(talkLabel) to talk", action: nil, keyEquivalent: "")
         m.addItem(withTitle: "Hold ⌃ Control to erase drawings", action: nil, keyEquivalent: "")
         m.addItem(item("Show board", #selector(showBoard), key: "b"))
         m.addItem(.separator())
 
         let voices = NSMenu()
-        voices.addItem(withTitle: "Female", action: nil, keyEquivalent: "")
+        for (group, list) in elevenVoices {
+            voices.addItem(withTitle: group, action: nil, keyEquivalent: "")
+            for (name, id) in list {
+                voices.addItem(item("   " + name, #selector(pickElevenVoice(_:)), on: elVoice == id, value: id))
+            }
+            voices.addItem(.separator())
+        }
+        let backups = NSMenu()
+        backups.addItem(withTitle: "Female", action: nil, keyEquivalent: "")
         for (name, id) in [("Heart — warm, natural (US)", "af_heart"), ("Bella — bright (US)", "af_bella"),
                            ("Nicole — soft, calm (US)", "af_nicole"), ("Emma — British", "bf_emma")] {
-            voices.addItem(item("   " + name, #selector(pickVoice(_:)), on: voiceChoice == id, value: id))
+            backups.addItem(item("   " + name, #selector(pickVoice(_:)), on: voiceChoice == id, value: id))
         }
-        voices.addItem(.separator())
-        voices.addItem(withTitle: "Male", action: nil, keyEquivalent: "")
+        backups.addItem(.separator())
+        backups.addItem(withTitle: "Male", action: nil, keyEquivalent: "")
         for (name, id) in [("Michael — friendly (US)", "am_michael"), ("Fenrir — deep (US)", "am_fenrir"),
                            ("Puck — lively (US)", "am_puck"), ("George — British", "bm_george")] {
-            voices.addItem(item("   " + name, #selector(pickVoice(_:)), on: voiceChoice == id, value: id))
+            backups.addItem(item("   " + name, #selector(pickVoice(_:)), on: voiceChoice == id, value: id))
         }
-        let vi = NSMenuItem(title: "Voice", action: nil, keyEquivalent: ""); vi.submenu = voices; m.addItem(vi)
+        let bi = NSMenuItem(title: "Backup voice (Kokoro)", action: nil, keyEquivalent: ""); bi.submenu = backups
+        voices.addItem(bi)
+        let vi = NSMenuItem(title: "Voice (ElevenLabs)", action: nil, keyEquivalent: ""); vi.submenu = voices; m.addItem(vi)
+
+        let keys = NSMenu()
+        let presets: [CGEventFlags] = [[.maskSecondaryFn, .maskControl], [.maskControl, .maskAlternate],
+                                       [.maskAlternate, .maskCommand], [.maskControl, .maskShift], [.maskSecondaryFn, .maskAlternate]]
+        for p in presets {
+            keys.addItem(item(keysLabel(p), #selector(pickTalkKeys(_:)), on: talkKeys == p, value: p.rawValue))
+        }
+        if !presets.contains(talkKeys) {
+            keys.addItem(item(keysLabel(talkKeys) + " (my own)", nil, on: true))
+        }
+        keys.addItem(.separator())
+        keys.addItem(item("Record my own shortcut…", #selector(startRecordingKeys)))
+        let ki = NSMenuItem(title: "Talk shortcut", action: nil, keyEquivalent: ""); ki.submenu = keys; m.addItem(ki)
 
         let speeds = NSMenu()
         for (name, v) in [("Very slow", 0.75), ("Slow", 0.85), ("Relaxed", 0.95), ("Normal", 1.05), ("Fast", 1.2), ("Very fast", 1.4)] {
@@ -2049,6 +2644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         colors.addItem(item("Change with the topic", #selector(pickColors(_:)), on: colorMode == "topic", value: "topic"))
         let ci = NSMenuItem(title: "Colors", action: nil, keyEquivalent: ""); ci.submenu = colors; m.addItem(ci)
         m.addItem(item("Open board automatically", #selector(toggleAutoBoard), on: autoBoard))
+        m.addItem(item("Sounds", #selector(toggleSounds), on: soundsOn))
         m.addItem(item("Edit Sulehri's rules (SULEHRI.md)…", #selector(editRules)))
         m.addItem(.separator())
         m.addItem(item("New lesson", #selector(newLesson), key: "n"))
@@ -2061,10 +2657,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func showBoard() { board.show(); board.panel.makeKeyAndOrderFront(nil) }
     @objc func pickVoice(_ s: NSMenuItem) { voiceChoice = s.representedObject as! String; rebuildMenu(); preview(); voice.warmAcks() }
+    @objc func pickElevenVoice(_ s: NSMenuItem) { elVoice = s.representedObject as! String; rebuildMenu(); preview(); voice.warmAcks() }
     @objc func pickSpeed(_ s: NSMenuItem) { speedChoice = s.representedObject as! Double; rebuildMenu(); preview(); voice.warmAcks() }
     @objc func pickModel(_ s: NSMenuItem) { modelChoice = s.representedObject as! String; rebuildMenu(); claude.warm() }
     @objc func toggleDeepThink() { deepThink.toggle(); rebuildMenu(); claude.warm() }
     @objc func toggleAutoBoard() { autoBoard.toggle(); rebuildMenu() }
+    @objc func toggleSounds() { soundsOn.toggle(); rebuildMenu(); Sounds.shared.play(.done, volume: 0.45) }
     @objc func pickColors(_ s: NSMenuItem) { colorMode = s.representedObject as! String; rebuildMenu(); refreshColors(force: true) }
     @objc func restart() {
         let p = Process()
@@ -2087,7 +2685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func preview() {
         guard !busy else { return }
-        let t = "Hi, I am Sulehri. Let's learn this together, step by step."
+        let t = "Hi, I am Sulehri."     // short, to save ElevenLabs credits
         voice.synth(t) { data in self.voice.play(data, text: t) {} }
     }
 
