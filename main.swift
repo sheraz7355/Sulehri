@@ -2,7 +2,7 @@
 // Hold the talk keys (default fn + Control), ask out loud, let go.
 // Sulehri looks at your screen, explains slowly in simple English,
 // draws on your screen live, and builds a diagram on the board.
-// Runs on your Claude plan through the `claude` command (Claude Code).
+// Runs through the `claude` command (Claude Code) or an OpenCode session — pick in the ✨ menu.
 // Voice: ElevenLabs (key ELEVEN_LABS in ~/Sulehri/.env), with Kokoro on your Mac as backup.
 
 import Cocoa
@@ -14,7 +14,9 @@ import WebKit
 
 let defaults = UserDefaults.standard
 func setting<T>(_ key: String, _ fallback: T) -> T { defaults.object(forKey: key) as? T ?? fallback }
+var backendChoice: String { get { setting("backend", "claude") } set { defaults.set(newValue, forKey: "backend") } }
 var modelChoice: String { get { setting("model", "sonnet") } set { defaults.set(newValue, forKey: "model") } }
+var openCodeModel: String { get { setting("ocModel", "opencode/big-pickle") } set { defaults.set(newValue, forKey: "ocModel") } }
 var voiceChoice: String { get { setting("voice", "af_heart") } set { defaults.set(newValue, forKey: "voice") } }
 /// Until you pick one, use the ElevenLabs voice closest to your old Kokoro choice.
 let elDefaults = ["af_heart": "EXAVITQu4vr4xnSDxMaL", "af_bella": "hpp4J3VqNfWAUOO0d1Us", "af_nicole": "XrExE9yKIg1WjnnlVkGX",
@@ -68,18 +70,53 @@ let shotsDir: URL = {
     return u
 }()
 
-func findClaude() -> String? {
-    for c in ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "\(home)/.claude/local/claude"]
-        where FileManager.default.isExecutableFile(atPath: c) { return c }
+func findExecutable(_ names: [String], _ command: String) -> String? {
+    for c in names where FileManager.default.isExecutableFile(atPath: c) { return c }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-    p.arguments = ["-lc", "command -v claude"]
+    p.arguments = ["-lc", "command -v \(command)"]
     let pipe = Pipe(); p.standardOutput = pipe
     try? p.run(); p.waitUntilExit()
     let s = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return s.isEmpty ? nil : s
 }
+
+func findClaude() -> String? {
+    findExecutable(["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude",
+                    "\(home)/.claude/local/claude"], "claude")
+}
+
+func findOpenCode() -> String? {
+    findExecutable(["\(home)/.local/bin/opencode", "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"], "opencode")
+}
+
+/// Fresh OpenCode session id (the CLI only accepts ids starting with `ses`).
+func newOpenCodeSession() -> String { "ses_" + UUID().uuidString.replacingOccurrences(of: "-", with: "") }
+
+/// Models OpenCode can use right now. Models on the free tier are marked FREE.
+func loadOpenCodeModels() -> [(String, String)] {
+    guard let exe = findOpenCode() else { return [("Big Pickle — FREE", "opencode/big-pickle")] }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: exe)
+    p.arguments = ["models"]
+    let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
+    try? p.run(); p.waitUntilExit()
+    let raw = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    var seen = Set<String>()
+    var result: [(String, String)] = []
+    for line in raw.split(separator: "\n") {
+        let id = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard id.contains("/"), !id.contains(" "), !seen.contains(id) else { continue }
+        seen.insert(id)
+        let free = id.hasSuffix("-free") || id == "opencode/big-pickle" || id.hasPrefix("opencode/")
+        let name = free ? "\(id)  · FREE" : id
+        result.append((name, id))
+    }
+    return result.isEmpty ? [("Big Pickle — FREE", "opencode/big-pickle")] : result
+}
+
+var openCodeModelCache: [(String, String)]?
 
 // MARK: - Palette
 
@@ -681,10 +718,24 @@ final class ReplyParser {
     }
 }
 
+/// One interface for both brains (Claude Code and OpenCode).
+protocol BrainBridge: AnyObject {
+    var sessionId: String? { get }
+    var isAvailable: Bool { get }
+    func warm()
+    func ask(_ question: String, shot: Shot?, laser: (String, String)?, web: String?,
+             onEvent: @escaping (ReplyEvent) -> Void, onStatus: @escaping (String) -> Void,
+             onDone: @escaping (String?) -> Void)
+    func cancel()
+    func switchSession(_ sid: String?)
+    func shutdown()
+}
+
 /// Keeps one Claude Code session warm, so each question starts answering right away.
 /// The screenshot and quick web results are sent together with the question (no extra tool steps).
-final class ClaudeBridge {
+final class ClaudeBridge: BrainBridge {
     let exe = findClaude()
+    var isAvailable: Bool { exe != nil }
     var sessionId: String?
     private var proc: Process?
     private var input: FileHandle?
@@ -875,6 +926,202 @@ final class ClaudeBridge {
             finish(nil)
         default: break
         }
+    }
+}
+
+/// Runs each question in an OpenCode session. Its JSON events feed the same lesson parser.
+final class OpenCodeBridge: BrainBridge {
+    let exe = findOpenCode()
+    var isAvailable: Bool { exe != nil }
+    var sessionId: String? = newOpenCodeSession()
+    private var proc: Process?
+    private var pending = Data()
+    private var errText = Data()
+    private var active = false
+    private var parser = ReplyParser()
+    private var text = ""
+    private var onEvent: ((ReplyEvent) -> Void)?
+    private var onStatus: ((String) -> Void)?
+    private var onDone: ((String?) -> Void)?
+
+    func warm() {}   // OpenCode starts a session only when there is a question
+
+    /// A private agent keeps Sulehri's rules as the system prompt and blocks every tool except
+    /// reading screenshots, web search/fetch, and the `mac` helper (no general shell access).
+    private func writeAgent() {
+        let dir = shotsDir.appendingPathComponent(".opencode/agents", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let header = """
+        ---
+        description: Sulehri, the friendly tutor next to your mouse
+        mode: primary
+        permissions:
+          - action: "*"
+            resource: "*"
+            effect: deny
+          - action: read
+            resource: "\(shotsDir.path)/**"
+            effect: allow
+          - action: webfetch
+            resource: "*"
+            effect: allow
+          - action: websearch
+            resource: "*"
+            effect: allow
+          - action: shell
+            resource: "mac *"
+            effect: allow
+        ---
+
+        """
+        let extra = deepThink ? "\n\nThink carefully before each short step." : ""
+        try? (header + loadRules() + extra + "\n").write(to: dir.appendingPathComponent("sulehri.md"),
+                                                         atomically: true, encoding: .utf8)
+    }
+
+    func ask(_ question: String, shot: Shot?, laser: (String, String)?, web: String?,
+             onEvent: @escaping (ReplyEvent) -> Void, onStatus: @escaping (String) -> Void,
+             onDone: @escaping (String?) -> Void) {
+        guard exe != nil else { onDone("I can't find OpenCode. Install it from opencode.ai and sign in once."); return }
+        guard !active else { onDone("I'm still answering the last question."); return }
+        writeAgent()
+        if sessionId == nil || !(sessionId!.hasPrefix("ses_")) { sessionId = newOpenCodeSession() }
+        let sid = sessionId!
+
+        var prompt = ""
+        var imagePath: String?
+        if let s = shot {
+            imagePath = laser?.0 ?? s.path
+            prompt += "A screenshot of my screen is attached (\(s.width)x\(s.height) pixels). It is already attached — no need to Read it. "
+            prompt += "My mouse is at about (\(s.cursorPx.0), \(s.cursorPx.1)).\n"
+            if let l = laser {
+                prompt += "The red line is my laser pointer trail while I was talking. It went through: \(l.1). That is what I was pointing at.\n"
+            }
+        }
+        if let w = web, !w.isEmpty {
+            prompt += "\nFresh web results for my question (already searched for you; use them, and only search again if they are not enough):\n\(w)\n"
+        }
+        prompt += "\nI said: \"\(question)\""
+
+        var args = ["run", "--format", "json", "--agent", "sulehri", "--model", openCodeModel,
+                    "--session", sid, "--auto"]
+        if let path = imagePath { args += ["--file", path] }
+        args.append(prompt)
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe!)
+        p.arguments = args
+        p.currentDirectoryURL = shotsDir
+        p.qualityOfService = .userInitiated
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "\(home)/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        p.environment = env
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out; p.standardError = err
+        out.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let chunk = h.availableData
+            DispatchQueue.main.async {
+                guard let self = self, self.proc === p else { return }
+                self.pending.append(chunk)
+                while let nl = self.pending.firstIndex(of: 0x0A) {
+                    let line = Data(self.pending[self.pending.startIndex..<nl])
+                    self.pending.removeSubrange(self.pending.startIndex...nl)
+                    self.handle(line)
+                }
+            }
+        }
+        err.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let chunk = h.availableData
+            DispatchQueue.main.async { if let self = self, self.errText.count < 4000 { self.errText.append(chunk) } }
+        }
+        p.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self = self, self.proc === p else { return }
+                self.proc = nil
+                if self.active {
+                    if !self.pending.isEmpty {
+                        let line = self.pending; self.pending = Data(); self.handle(line)
+                    }
+                    self.parser.fallback(self.text).forEach { self.onEvent?($0) }
+                    let msg = String(data: self.errText, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    self.finish(msg.isEmpty ? nil : String(msg.prefix(300)))
+                }
+            }
+        }
+        pending = Data(); errText = Data(); text = ""
+        parser = ReplyParser()
+        do { try p.run() } catch { onDone("Couldn't start OpenCode. Please try again."); return }
+        proc = p
+        active = true
+        self.onEvent = onEvent; self.onStatus = onStatus; self.onDone = onDone
+    }
+
+    private func finish(_ err: String?) {
+        guard active else { return }
+        active = false
+        let d = onDone
+        onEvent = nil; onStatus = nil; onDone = nil
+        stopProcess()
+        d?(err)
+    }
+
+    private func handle(_ line: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+        if let sid = obj["sessionID"] as? String, sid.hasPrefix("ses_") { sessionId = sid }
+        guard active else { return }
+        switch obj["type"] as? String {
+        case "text":
+            guard let part = obj["part"] as? [String: Any], let t = part["text"] as? String else { return }
+            text += t
+            parser.feed(text).forEach { onEvent?($0) }
+        case "tool_use":
+            let tool = ((obj["part"] as? [String: Any])?["tool"] as? String) ?? ""
+            switch tool {
+            case "websearch": onStatus?("Searching the internet…")
+            case "webfetch": onStatus?("Reading a web page…")
+            case "bash": onStatus?("Working on your Mac…")
+            default: onStatus?("Working…")
+            }
+        case "error":
+            let e = (obj["error"] as? [String: Any]) ?? [:]
+            let msg = (e["message"] as? String)
+                ?? ((e["data"] as? [String: Any])?["message"] as? String)
+                ?? "OpenCode returned an error."
+            let friendly = msg.localizedCaseInsensitiveContains("free usage limit")
+                ? "OpenCode's free models are out of quota right now. Try later or connect another provider."
+                : msg
+            finish(friendly)
+        default: break
+        }
+    }
+
+    private func stopProcess() {
+        guard let p = proc else { return }
+        proc = nil
+        let pid = p.processIdentifier
+        p.terminate()
+        let k = Process()
+        k.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        k.arguments = ["-TERM", "-P", "\(pid)"]
+        try? k.run()
+        let m = Process()
+        m.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        m.arguments = ["-f", "cliclick|\\.local/bin/mac "]
+        try? m.run()
+    }
+
+    func shutdown() { active = false; stopProcess() }
+
+    func cancel() {
+        guard active else { return }
+        active = false; onEvent = nil; onStatus = nil; onDone = nil
+        stopProcess()
+    }
+
+    func switchSession(_ sid: String?) {
+        cancel(); stopProcess()
+        sessionId = (sid?.hasPrefix("ses_") == true) ? sid : newOpenCodeSession()
     }
 }
 
@@ -1802,7 +2049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     let listener = Listener()
     let voice = Voice()
-    let claude = ClaudeBridge()
+    let claude: BrainBridge = backendChoice == "opencode" ? OpenCodeBridge() : ClaudeBridge()
 
     // Cursor motion
     var pos = NSEvent.mouseLocation
@@ -1938,8 +2185,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(timer, forMode: .common)
 
-        if claude.exe == nil {
-            topBar.show(.idle, "I can't find Claude Code. Install it and run claude once to log in.")
+        if !claude.isAvailable {
+            topBar.show(.idle, backendChoice == "opencode"
+                ? "I can't find OpenCode. Install it from opencode.ai and sign in once."
+                : "I can't find Claude Code. Install it and run claude once to log in.")
         } else if !CGPreflightScreenCaptureAccess() {
             // macOS only applies Screen Recording after the app restarts.
             topBar.show(.idle, "Please allow Screen Recording for Sulehri in System Settings, then choose ✨ → Restart Sulehri.")
@@ -2632,11 +2881,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let si = NSMenuItem(title: "Speaking speed", action: nil, keyEquivalent: ""); si.submenu = speeds; m.addItem(si)
 
+        let brains = NSMenu()
+        brains.addItem(item("Claude Code — your plan", #selector(pickBackend(_:)), on: backendChoice == "claude", value: "claude"))
+        brains.addItem(item("OpenCode — free models", #selector(pickBackend(_:)), on: backendChoice == "opencode", value: "opencode"))
+        let brainItem = NSMenuItem(title: "Brain (Claude Code / OpenCode)", action: nil, keyEquivalent: "")
+        brainItem.submenu = brains; m.addItem(brainItem)
+
         let models = NSMenu()
-        for (name, id) in [("Haiku — fastest", "haiku"), ("Sonnet — balanced", "sonnet"), ("Opus — best explanations", "opus")] {
-            models.addItem(item(name, #selector(pickModel(_:)), on: modelChoice == id, value: id))
+        if backendChoice == "opencode" {
+            if openCodeModelCache == nil { openCodeModelCache = loadOpenCodeModels() }
+            for (name, id) in openCodeModelCache! {
+                models.addItem(item(name, #selector(pickOpenCodeModel(_:)), on: openCodeModel == id, value: id))
+            }
+            models.addItem(.separator())
+            models.addItem(item("Refresh model list…", #selector(refreshOpenCodeModels)))
+        } else {
+            for (name, id) in [("Haiku — fastest", "haiku"), ("Sonnet — balanced", "sonnet"), ("Opus — best explanations", "opus")] {
+                models.addItem(item(name, #selector(pickModel(_:)), on: modelChoice == id, value: id))
+            }
         }
-        let mi = NSMenuItem(title: "Brain (Claude model)", action: nil, keyEquivalent: ""); mi.submenu = models; m.addItem(mi)
+        let mi = NSMenuItem(title: backendChoice == "opencode" ? "Brain (OpenCode model)" : "Brain (Claude model)",
+                            action: nil, keyEquivalent: ""); mi.submenu = models; m.addItem(mi)
 
         m.addItem(item("Think deeper (slower, for hard problems)", #selector(toggleDeepThink), on: deepThink))
         let colors = NSMenu()
@@ -2660,6 +2925,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func pickElevenVoice(_ s: NSMenuItem) { elVoice = s.representedObject as! String; rebuildMenu(); preview(); voice.warmAcks() }
     @objc func pickSpeed(_ s: NSMenuItem) { speedChoice = s.representedObject as! Double; rebuildMenu(); preview(); voice.warmAcks() }
     @objc func pickModel(_ s: NSMenuItem) { modelChoice = s.representedObject as! String; rebuildMenu(); claude.warm() }
+    @objc func pickOpenCodeModel(_ s: NSMenuItem) { openCodeModel = s.representedObject as! String; rebuildMenu() }
+    @objc func refreshOpenCodeModels() { openCodeModelCache = nil; rebuildMenu() }
+    @objc func pickBackend(_ s: NSMenuItem) {
+        guard let b = s.representedObject as? String else { return }
+        backendChoice = b
+        rebuildMenu()
+        restart()   // the bridge is chosen when the app starts
+    }
     @objc func toggleDeepThink() { deepThink.toggle(); rebuildMenu(); claude.warm() }
     @objc func toggleAutoBoard() { autoBoard.toggle(); rebuildMenu() }
     @objc func toggleSounds() { soundsOn.toggle(); rebuildMenu(); Sounds.shared.play(.done, volume: 0.45) }
